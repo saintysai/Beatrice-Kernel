@@ -1,0 +1,6 @@
+out/
+*.zip
+*.img
+__pycache__/
+*.py[cod]
+.pytest_cache/
