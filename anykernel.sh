@@ -8,7 +8,7 @@ do.devicecheck=0
 do.modules=0
 do.systemless=1
 do.cleanup=1
-do.cleanuponabort=0
+do.cleanuponabort=1
 device.name1=
 device.name2=
 device.name3=
@@ -25,6 +25,7 @@ IS_SLOT_DEVICE=auto;
 RAMDISK_COMPRESSION=auto;
 PATCH_VBMETA_FLAG=auto;
 NO_BLOCK_DISPLAY=1;
+NO_MAGISK_CHECK=1;
 
 . tools/ak3-core.sh;
 
