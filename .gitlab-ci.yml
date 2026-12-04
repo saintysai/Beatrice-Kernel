@@ -1,0 +1,9 @@
+image: python:3.12-slim
+
+validate:
+  stage: test
+  script:
+    - python3 scripts/check-defconfig.py
+    - python3 scripts/check-patches.py
+    - python3 -m unittest discover -s scripts/tests -v
+    - bash -n anykernel.sh scripts/apply-patches.sh scripts/build.sh
