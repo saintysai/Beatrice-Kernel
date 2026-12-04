@@ -1,0 +1,31 @@
+name: Validate
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check defconfig
+        run: python3 scripts/check-defconfig.py
+      - name: Check patches and overlays
+        run: python3 scripts/check-patches.py
+      - name: Run validator unit tests
+        run: python3 -m unittest discover -s scripts/tests -v
+      - name: Compile Python scripts
+        run: python3 -m py_compile scripts/*.py scripts/tests/*.py
+      - name: Check shell script syntax
+        run: bash -n anykernel.sh scripts/apply-patches.sh scripts/build.sh
