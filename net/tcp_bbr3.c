@@ -471,6 +471,9 @@ static void bbr3_cwnd_event(struct sock *sk, enum tcp_ca_event event)
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr3 *bbr = bbr3_get_priv(sk);
 
+	if (unlikely(!bbr || !bbr->initialized))
+		return;
+
 	if (event == CA_EVENT_TX_START) {
 		if (!tp->app_limited)
 			return;
@@ -2025,6 +2028,11 @@ static void bbr3_init(struct sock *sk)
 	struct bbr3 **bbr3_ptr = (struct bbr3 **)inet_csk_ca(sk);
 	struct bbr3 *bbr;
 
+	if (*bbr3_ptr) {
+		kfree(*bbr3_ptr);
+		*bbr3_ptr = NULL;
+	}
+
 	bbr = kmalloc(sizeof(struct bbr3), GFP_ATOMIC);
 	if (unlikely(!bbr))
 		return;
@@ -2145,6 +2153,9 @@ static void bbr3_skb_marked_lost(struct sock *sk,
 	struct bbr3 *bbr = bbr3_get_priv(sk);
 	struct tcp_skb_cb *scb = TCP_SKB_CB(skb);
 	struct rate_sample rs = {};
+
+	if (unlikely(!bbr || !bbr->initialized))
+		return;
 
 	bbr_note_loss(sk);
 
