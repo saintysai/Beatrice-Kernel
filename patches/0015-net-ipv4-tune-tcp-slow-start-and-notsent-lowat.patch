@@ -1,6 +1,8 @@
+diff --git a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+index 8849ef6c7..acd6fc1df 100644
 --- a/net/ipv4/tcp_ipv4.c
 +++ b/net/ipv4/tcp_ipv4.c
-@@ -3178,7 +3178,7 @@
+@@ -3176,7 +3176,7 @@ static int __net_init tcp_sk_init(struct net *net)
  	net->ipv4.sysctl_tcp_retries2 = TCP_RETR2;
  	net->ipv4.sysctl_tcp_orphan_retries = 0;
  	net->ipv4.sysctl_tcp_fin_timeout = TCP_FIN_TIMEOUT;
@@ -9,7 +11,7 @@
  	net->ipv4.sysctl_tcp_tw_reuse = 2;
  	net->ipv4.sysctl_tcp_no_ssthresh_metrics_save = 1;
  
-@@ -3190,7 +3190,7 @@
+@@ -3188,7 +3188,7 @@ static int __net_init tcp_sk_init(struct net *net)
  	net->ipv4.sysctl_tcp_timestamps = 1;
  	net->ipv4.sysctl_tcp_early_retrans = 3;
  	net->ipv4.sysctl_tcp_recovery = TCP_RACK_LOSS_DETECTION;

@@ -1,5 +1,5 @@
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index 8366e1e7a..c36d23061 100644
+index 8366e1e7a..eb4fc9e82 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
 @@ -95,9 +95,9 @@ unsigned int sysctl_sched_tunable_scaling = SCHED_TUNABLESCALING_LOG;
@@ -14,6 +14,15 @@ index 8366e1e7a..c36d23061 100644
  
  /*
   * Minimal preemption granularity for CPU-bound SCHED_IDLE tasks.
+@@ -111,7 +111,7 @@ EXPORT_SYMBOL_GPL(sysctl_sched_idle_min_granularity);
+ /*
+  * This value is kept at sysctl_sched_latency/sysctl_sched_min_granularity
+  */
+-static unsigned int sched_nr_latency = 8;
++static unsigned int sched_nr_latency = 6;
+ 
+ /*
+  * After fork, child runs first. If set to 0 (default) then
 @@ -128,11 +128,11 @@ unsigned int sysctl_sched_child_runs_first __read_mostly;
   *
   * (default: 1 msec * (1 + ilog(ncpus)), units: nanoseconds)
