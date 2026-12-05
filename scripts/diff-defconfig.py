@@ -28,13 +28,16 @@ def format_value(val):
     return "n" if val is None else val
 
 
-def diff_configs(base_symbols, target_symbols, pattern=None):
+def diff_configs(base_symbols, target_symbols, pattern=None, only_shared=False):
     regex = re.compile(pattern) if pattern else None
     added = {}
     removed = {}
     changed = {}
 
-    all_keys = sorted(set(base_symbols.keys()) | set(target_symbols.keys()))
+    if only_shared:
+        all_keys = sorted(set(base_symbols.keys()) & set(target_symbols.keys()))
+    else:
+        all_keys = sorted(set(base_symbols.keys()) | set(target_symbols.keys()))
     for key in all_keys:
         if regex and not regex.search(key):
             continue
@@ -104,6 +107,11 @@ def main(argv=None):
         help="Optional regex to filter CONFIG_ symbol names",
     )
     parser.add_argument(
+        "--only-shared",
+        action="store_true",
+        help="Compare only symbols present in both base and target configs",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON output",
@@ -117,7 +125,12 @@ def main(argv=None):
 
     base_syms = parse_config(args.base)
     target_syms = parse_config(args.target)
-    result = diff_configs(base_syms, target_syms, pattern=args.pattern)
+    result = diff_configs(
+        base_syms,
+        target_syms,
+        pattern=args.pattern,
+        only_shared=args.only_shared,
+    )
 
     if args.json:
         payload = {

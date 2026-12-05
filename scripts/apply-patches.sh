@@ -13,9 +13,18 @@ OVERLAYS=(
 	"susfs/susfs_def.h:include/linux/susfs_def.h"
 )
 
+STAGE_ROOT=""
+
+cleanup_stage() {
+	if [[ -n "$STAGE_ROOT" && -d "$STAGE_ROOT" ]]; then
+		rm -rf "$STAGE_ROOT"
+	fi
+}
+trap cleanup_stage EXIT
+
 usage() {
 	cat <<EOF
-Usage: $(basename "$0") <mode> --kernel-dir <path> [--ksu-dir <path>]
+Usage: $(basename "$0") <mode> --kernel-dir <path> [--ksu-dir <path>] [--no-ksu]
 
 Modes:
   --apply          Apply patches and install net/ and susfs/ overlays
@@ -26,6 +35,7 @@ Modes:
 Options:
   --kernel-dir DIR Target Android GKI 6.1 kernel source directory
   --ksu-dir DIR    Optional KernelSU source directory for KSU patches
+  --no-ksu         Skip KernelSU/SuSFS patches and susfs/ overlays
   -h, --help       Show this help message
 EOF
 }
@@ -35,6 +45,21 @@ is_ksu_patch() {
 	grep -qE '^\+\+\+ b/kernel/(Kbuild|manager/|preinit/|tools/code_generation/preinit_runner/)' "$patch_file"
 }
 
+is_ksu_or_susfs_patch() {
+	local patch_file="$1"
+	local base
+	base="$(basename "$patch_file")"
+	if is_ksu_patch "$patch_file"; then
+		return 0
+	fi
+	[[ "$base" == *ksu* || "$base" == *susfs* ]]
+}
+
+is_susfs_overlay() {
+	local src_rel="$1"
+	[[ "$src_rel" == susfs/* ]]
+}
+
 resolve_ksu_dir() {
 	local kernel_dir="$1"
 	local explicit_ksu="$2"
@@ -42,14 +67,23 @@ resolve_ksu_dir() {
 		printf '%s\n' "$explicit_ksu"
 		return 0
 	fi
-	local candidate
+	local candidate resolved
 	for candidate in \
 		"${kernel_dir}/KernelSU" \
 		"${kernel_dir}/KernelSU-Next" \
-		"${kernel_dir}/BakaSU"; do
+		"${kernel_dir}/BakaSU" \
+		"${kernel_dir}/KowSU" \
+		"${kernel_dir}/drivers/kernelsu"; do
 		if [[ -d "${candidate}/kernel" ]]; then
 			printf '%s\n' "$candidate"
 			return 0
+		fi
+		if [[ -L "$candidate" && -d "$candidate" ]]; then
+			resolved="$(cd -P "$candidate" && pwd)"
+			if [[ "$(basename "$resolved")" == "kernel" && -d "$(dirname "$resolved")/kernel" ]]; then
+				dirname "$resolved"
+				return 0
+			fi
 		fi
 	done
 	return 0
@@ -58,9 +92,9 @@ resolve_ksu_dir() {
 patch_state() {
 	local target_dir="$1"
 	local patch_file="$2"
-	if patch -p1 -R --dry-run --batch --silent --force -d "$target_dir" < "$patch_file" >/dev/null 2>&1; then
+	if patch -p1 -R --fuzz=0 --dry-run --batch --silent --force -d "$target_dir" < "$patch_file" >/dev/null 2>&1; then
 		printf 'applied\n'
-	elif patch -p1 --dry-run --batch --silent --force -d "$target_dir" < "$patch_file" >/dev/null 2>&1; then
+	elif patch -p1 --fuzz=0 --dry-run --batch --silent --force -d "$target_dir" < "$patch_file" >/dev/null 2>&1; then
 		printf 'pending\n'
 	else
 		printf 'conflict\n'
@@ -92,12 +126,31 @@ collect_patches() {
 	fi
 }
 
+stage_patch_targets() {
+	local src_dir="$1"
+	local dst_dir="$2"
+	local patch_file="$3"
+	local rel
+	while IFS= read -r rel; do
+		[[ -n "$rel" ]] || continue
+		if [[ -f "${src_dir}/${rel}" && ! -f "${dst_dir}/${rel}" ]]; then
+			mkdir -p "${dst_dir}/$(dirname "$rel")"
+			cp -p "${src_dir}/${rel}" "${dst_dir}/${rel}"
+		fi
+	done < <(grep -E '^(\+\+\+|---) [ab]/' "$patch_file" | sed -E 's@^(\+\+\+|---) [ab]/@@; s/\t.*//' | sort -u)
+}
+
 cmd_status() {
 	local kernel_dir="$1"
 	local ksu_dir="$2"
+	local no_ksu="$3"
 	local patch_file base target state entry src_rel dst_rel
 	for patch_file in "${PATCHES[@]}"; do
 		base="$(basename "$patch_file")"
+		if [[ "$no_ksu" -eq 1 ]] && is_ksu_or_susfs_patch "$patch_file"; then
+			printf 'patch   %-58s skipped (--no-ksu)\n' "$base"
+			continue
+		fi
 		if is_ksu_patch "$patch_file"; then
 			if [[ -z "$ksu_dir" || ! -d "$ksu_dir" ]]; then
 				printf 'patch   %-58s skipped (no ksu-dir)\n' "$base"
@@ -113,6 +166,10 @@ cmd_status() {
 	for entry in "${OVERLAYS[@]}"; do
 		src_rel="${entry%%:*}"
 		dst_rel="${entry#*:}"
+		if [[ "$no_ksu" -eq 1 ]] && is_susfs_overlay "$src_rel"; then
+			printf 'overlay %-58s skipped (--no-ksu)\n' "${src_rel} -> ${dst_rel}"
+			continue
+		fi
 		state="$(overlay_state "$kernel_dir" "$src_rel" "$dst_rel")"
 		printf 'overlay %-58s %s\n' "${src_rel} -> ${dst_rel}" "$state"
 	done
@@ -121,28 +178,49 @@ cmd_status() {
 cmd_check() {
 	local kernel_dir="$1"
 	local ksu_dir="$2"
+	local no_ksu="$3"
 	local failed=0
-	local patch_file base target state entry src_rel dst_rel
+	local patch_file base src_target stage_target state entry src_rel dst_rel
+	STAGE_ROOT="$(mktemp -d)"
+	local stage_kernel="${STAGE_ROOT}/kernel"
+	local stage_ksu="${STAGE_ROOT}/ksu"
+	mkdir -p "$stage_kernel" "$stage_ksu"
+
 	for patch_file in "${PATCHES[@]}"; do
 		base="$(basename "$patch_file")"
+		if [[ "$no_ksu" -eq 1 ]] && is_ksu_or_susfs_patch "$patch_file"; then
+			printf 'skip    %s (--no-ksu)\n' "$base"
+			continue
+		fi
 		if is_ksu_patch "$patch_file"; then
 			if [[ -z "$ksu_dir" || ! -d "$ksu_dir" ]]; then
 				printf 'skip    %s (no ksu-dir)\n' "$base"
 				continue
 			fi
-			target="$ksu_dir"
+			src_target="$ksu_dir"
+			stage_target="$stage_ksu"
 		else
-			target="$kernel_dir"
+			src_target="$kernel_dir"
+			stage_target="$stage_kernel"
 		fi
-		state="$(patch_state "$target" "$patch_file")"
+		stage_patch_targets "$src_target" "$stage_target" "$patch_file"
+		state="$(patch_state "$stage_target" "$patch_file")"
 		printf '%-7s %s\n' "$state" "$base"
-		if [[ "$state" == "conflict" ]]; then
+		if [[ "$state" == "pending" ]]; then
+			if ! patch -p1 --fuzz=0 --batch --silent --no-backup-if-mismatch -d "$stage_target" < "$patch_file" >/dev/null 2>&1; then
+				failed=1
+			fi
+		elif [[ "$state" == "conflict" ]]; then
 			failed=1
 		fi
 	done
 	for entry in "${OVERLAYS[@]}"; do
 		src_rel="${entry%%:*}"
 		dst_rel="${entry#*:}"
+		if [[ "$no_ksu" -eq 1 ]] && is_susfs_overlay "$src_rel"; then
+			printf 'skip    %s -> %s (--no-ksu)\n' "$src_rel" "$dst_rel"
+			continue
+		fi
 		if [[ ! -f "${REPO_DIR}/${src_rel}" ]]; then
 			printf 'missing source %s\n' "$src_rel" >&2
 			failed=1
@@ -157,9 +235,14 @@ cmd_check() {
 cmd_apply() {
 	local kernel_dir="$1"
 	local ksu_dir="$2"
+	local no_ksu="$3"
 	local patch_file base target state entry src_rel dst_rel
 	for patch_file in "${PATCHES[@]}"; do
 		base="$(basename "$patch_file")"
+		if [[ "$no_ksu" -eq 1 ]] && is_ksu_or_susfs_patch "$patch_file"; then
+			printf 'skip    %s (--no-ksu)\n' "$base"
+			continue
+		fi
 		if is_ksu_patch "$patch_file"; then
 			if [[ -z "$ksu_dir" || ! -d "$ksu_dir" ]]; then
 				printf 'skip    %s (no ksu-dir)\n' "$base"
@@ -175,7 +258,7 @@ cmd_apply() {
 				printf 'exists  %s\n' "$base"
 				;;
 			pending)
-				patch -p1 --batch --no-backup-if-mismatch -d "$target" < "$patch_file"
+				patch -p1 --fuzz=0 --batch --no-backup-if-mismatch -d "$target" < "$patch_file"
 				printf 'applied %s\n' "$base"
 				;;
 			*)
@@ -187,6 +270,10 @@ cmd_apply() {
 	for entry in "${OVERLAYS[@]}"; do
 		src_rel="${entry%%:*}"
 		dst_rel="${entry#*:}"
+		if [[ "$no_ksu" -eq 1 ]] && is_susfs_overlay "$src_rel"; then
+			printf 'skip    %s -> %s (--no-ksu)\n' "$src_rel" "$dst_rel"
+			continue
+		fi
 		install -D -m 0644 "${REPO_DIR}/${src_rel}" "${kernel_dir}/${dst_rel}"
 		printf 'copied  %s -> %s\n' "$src_rel" "$dst_rel"
 	done
@@ -195,9 +282,15 @@ cmd_apply() {
 cmd_revert() {
 	local kernel_dir="$1"
 	local ksu_dir="$2"
-	local entry dst_rel dst idx patch_file base target state
+	local no_ksu="$3"
+	local entry src_rel dst_rel dst idx patch_file base target state
 	for entry in "${OVERLAYS[@]}"; do
+		src_rel="${entry%%:*}"
 		dst_rel="${entry#*:}"
+		if [[ "$no_ksu" -eq 1 ]] && is_susfs_overlay "$src_rel"; then
+			printf 'skip    %s (--no-ksu)\n' "$dst_rel"
+			continue
+		fi
 		dst="${kernel_dir}/${dst_rel}"
 		if [[ -f "$dst" ]]; then
 			rm -f "$dst"
@@ -207,6 +300,10 @@ cmd_revert() {
 	for (( idx=${#PATCHES[@]}-1; idx>=0; idx-- )); do
 		patch_file="${PATCHES[$idx]}"
 		base="$(basename "$patch_file")"
+		if [[ "$no_ksu" -eq 1 ]] && is_ksu_or_susfs_patch "$patch_file"; then
+			printf 'skip    %s (--no-ksu)\n' "$base"
+			continue
+		fi
 		if is_ksu_patch "$patch_file"; then
 			if [[ -z "$ksu_dir" || ! -d "$ksu_dir" ]]; then
 				printf 'skip    %s (no ksu-dir)\n' "$base"
@@ -218,7 +315,7 @@ cmd_revert() {
 		fi
 		state="$(patch_state "$target" "$patch_file")"
 		if [[ "$state" == "applied" ]]; then
-			patch -p1 -R --batch --no-backup-if-mismatch -d "$target" < "$patch_file"
+			patch -p1 -R --fuzz=0 --batch --no-backup-if-mismatch -d "$target" < "$patch_file"
 			printf 'reverted %s\n' "$base"
 		else
 			printf 'skip    %s (%s)\n' "$base" "$state"
@@ -230,6 +327,7 @@ main() {
 	local mode=""
 	local kernel_dir=""
 	local ksu_dir=""
+	local no_ksu=0
 
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
@@ -250,6 +348,10 @@ main() {
 				[[ $# -ge 2 ]] || { echo "error: --ksu-dir requires an argument" >&2; exit 2; }
 				ksu_dir="$2"
 				shift 2
+				;;
+			--no-ksu)
+				no_ksu=1
+				shift
 				;;
 			-h|--help)
 				usage
@@ -285,22 +387,26 @@ main() {
 	fi
 
 	kernel_dir="$(cd "$kernel_dir" && pwd)"
-	ksu_dir="$(resolve_ksu_dir "$kernel_dir" "$ksu_dir")"
-	if [[ -n "$ksu_dir" ]]; then
-		if [[ ! -d "$ksu_dir" ]]; then
-			echo "error: --ksu-dir does not exist: ${ksu_dir}" >&2
-			exit 2
+	if [[ "$no_ksu" -eq 0 ]]; then
+		ksu_dir="$(resolve_ksu_dir "$kernel_dir" "$ksu_dir")"
+		if [[ -n "$ksu_dir" ]]; then
+			if [[ ! -d "$ksu_dir" ]]; then
+				echo "error: --ksu-dir does not exist: ${ksu_dir}" >&2
+				exit 2
+			fi
+			ksu_dir="$(cd "$ksu_dir" && pwd)"
 		fi
-		ksu_dir="$(cd "$ksu_dir" && pwd)"
+	else
+		ksu_dir=""
 	fi
 
 	collect_patches
 
 	case "$mode" in
-		apply) cmd_apply "$kernel_dir" "$ksu_dir" ;;
-		check) cmd_check "$kernel_dir" "$ksu_dir" ;;
-		revert) cmd_revert "$kernel_dir" "$ksu_dir" ;;
-		status) cmd_status "$kernel_dir" "$ksu_dir" ;;
+		apply) cmd_apply "$kernel_dir" "$ksu_dir" "$no_ksu" ;;
+		check) cmd_check "$kernel_dir" "$ksu_dir" "$no_ksu" ;;
+		revert) cmd_revert "$kernel_dir" "$ksu_dir" "$no_ksu" ;;
+		status) cmd_status "$kernel_dir" "$ksu_dir" "$no_ksu" ;;
 	esac
 }
 

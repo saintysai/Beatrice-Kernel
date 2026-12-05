@@ -5,10 +5,14 @@ import re
 import sys
 
 PATCH_NAME_RE = re.compile(r"^(\d{4})-[A-Za-z0-9._-]+\.patch$")
-HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 PP_IF_RE = re.compile(r"^#\s*(?:if|ifdef|ifndef)\b")
 PP_ENDIF_RE = re.compile(r"^#\s*endif\b")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+([<"][^>"]+[>"])')
+STRUCT_OPEN_RE = re.compile(r"^\s*(?:typedef\s+)?struct(?:\s+[A-Za-z_][A-Za-z0-9_]*)?\s*\{")
+STRUCT_HEAD_RE = re.compile(r"^\s*(?:typedef\s+)?struct\s+[A-Za-z_][A-Za-z0-9_]*\s*$")
+GENKSYMS_PP_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef)\b.*\b__GENKSYMS__\b")
+KABI_USE_RE = re.compile(r"\bANDROID_KABI_USE\b")
 
 OVERLAY_SPECS = {
     "net/tcp_bbr3.c": {
@@ -34,12 +38,12 @@ OVERLAY_SPECS = {
 }
 
 PATCH_WIRING_CHECKS = {
-    "0010-net-ipv4-bbr3-plb-tfo.patch": ("tcp_bbr3.o", "tcp_plb.o"),
-    "0011-ksu-susfs-v2.4.0.patch": ("susfs.o",),
+    "0008-net-ipv4-bbr3-plb-tfo.patch": ("tcp_bbr3.o", "tcp_plb.o"),
+    "0009-ksu-susfs-v2.4.0.patch": ("susfs.o",),
 }
 
 
-def strip_c_comments_and_literals(text):
+def strip_c_comments(text, strip_literals=False):
     out = []
     i = 0
     n = len(text)
@@ -60,24 +64,153 @@ def strip_c_comments_and_literals(text):
             i += 2
         elif c in ('"', "'"):
             quote = c
-            out.append(" ")
+            if strip_literals:
+                out.append(" ")
+            else:
+                out.append(c)
             i += 1
             while i < n and text[i] != quote:
                 if text[i] == "\\" and i + 1 < n:
-                    if text[i + 1] == "\n":
+                    if not strip_literals:
+                        out.append(text[i])
+                        out.append(text[i + 1])
+                    elif text[i + 1] == "\n":
                         out.append("\n")
                     i += 2
                 else:
                     if text[i] == "\n":
                         return None, f"unterminated literal {quote}"
+                    if not strip_literals:
+                        out.append(text[i])
                     i += 1
             if i >= n:
                 return None, f"unterminated literal {quote}"
+            if not strip_literals:
+                out.append(quote)
             i += 1
         else:
             out.append(c)
             i += 1
     return "".join(out), None
+
+
+def strip_c_comments_and_literals(text):
+    return strip_c_comments(text, strip_literals=True)
+
+
+def strip_line_comments(line, in_block_comment):
+    out = []
+    i = 0
+    n = len(line)
+    while i < n:
+        if in_block_comment:
+            if line[i] == "*" and i + 1 < n and line[i + 1] == "/":
+                in_block_comment = False
+                i += 2
+            else:
+                i += 1
+        elif line[i] == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        elif line[i] == "/" and i + 1 < n and line[i + 1] == "*":
+            in_block_comment = True
+            i += 2
+        elif line[i] in ('"', "'"):
+            quote = line[i]
+            out.append(quote)
+            i += 1
+            while i < n and line[i] != quote:
+                if line[i] == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            if i < n:
+                out.append(quote)
+                i += 1
+        else:
+            out.append(line[i])
+            i += 1
+    return "".join(out), in_block_comment
+
+
+def check_kmi_header_hunk(path, rel_file, hunk_ctx, hunk_lines):
+    errors = []
+    existing_struct_depth = 0
+    ctx_clean, _ = strip_line_comments(hunk_ctx, False)
+    if STRUCT_OPEN_RE.match(ctx_clean) and "(" not in ctx_clean.split("{", 1)[0]:
+        net = ctx_clean.count("{") - ctx_clean.count("}")
+        if net > 0:
+            existing_struct_depth = net
+
+    pp_stack = []
+    pending_struct_ctx = False
+    kabi_paren_depth = 0
+    in_block_comment = False
+
+    for lineno, hline in hunk_lines:
+        if hline.startswith("-") or hline.startswith("\\"):
+            continue
+        is_add = hline.startswith("+")
+        code = hline[1:] if hline else ""
+        clean_code, in_block_comment = strip_line_comments(code, in_block_comment)
+        stripped = clean_code.strip()
+
+        if PP_IF_RE.match(stripped):
+            pp_stack.append(bool(GENKSYMS_PP_RE.match(stripped)))
+            continue
+        if PP_ENDIF_RE.match(stripped):
+            if pp_stack:
+                pp_stack.pop()
+            continue
+        if stripped.startswith("#"):
+            continue
+
+        if not is_add:
+            if existing_struct_depth == 0:
+                if pending_struct_ctx and stripped.startswith("{"):
+                    net = stripped.count("{") - stripped.count("}")
+                    if net > 0:
+                        existing_struct_depth = net
+                    pending_struct_ctx = False
+                else:
+                    pending_struct_ctx = bool(STRUCT_HEAD_RE.match(stripped))
+                    if STRUCT_OPEN_RE.match(stripped) and "(" not in stripped.split("{", 1)[0]:
+                        net = stripped.count("{") - stripped.count("}")
+                        if net > 0:
+                            existing_struct_depth = net
+            else:
+                existing_struct_depth = max(
+                    0,
+                    existing_struct_depth + stripped.count("{") - stripped.count("}"),
+                )
+            continue
+
+        if existing_struct_depth == 0:
+            continue
+
+        if not stripped:
+            continue
+
+        if stripped in ("}", "};"):
+            existing_struct_depth = max(0, existing_struct_depth - stripped.count("}"))
+            continue
+
+        guarded_by_kabi = False
+        if KABI_USE_RE.search(stripped) or kabi_paren_depth > 0:
+            kabi_paren_depth = max(0, kabi_paren_depth + stripped.count("(") - stripped.count(")"))
+            guarded_by_kabi = True
+
+        if not any(pp_stack) and not guarded_by_kabi:
+            errors.append(
+                f"{path}:{lineno}: unguarded struct modification in exported header {rel_file} "
+                f"(requires __GENKSYMS__ guard or ANDROID_KABI_USE)"
+            )
+
+        existing_struct_depth = max(
+            0,
+            existing_struct_depth + stripped.count("{") - stripped.count("}"),
+        )
+
+    return errors
 
 
 def validate_patch_file(path):
@@ -90,12 +223,14 @@ def validate_patch_file(path):
     file_headers = 0
     hunk_count = 0
     has_active_file = False
+    current_rel_file = ""
     i = 0
     n = len(lines)
     while i < n:
         line = lines[i]
         if line.startswith("diff --git "):
             has_active_file = False
+            current_rel_file = ""
             i += 1
             continue
         if line.startswith("--- "):
@@ -103,6 +238,10 @@ def validate_patch_file(path):
                 errors.append(f"{path}:{i + 1}: '--- ' header not followed by '+++ '")
                 i += 1
                 continue
+            plus_target = lines[i + 1][4:].split("\t", 1)[0].strip()
+            if plus_target.startswith("b/"):
+                plus_target = plus_target[2:]
+            current_rel_file = plus_target
             file_headers += 1
             has_active_file = True
             i += 2
@@ -114,21 +253,26 @@ def validate_patch_file(path):
             hunk_start = i + 1
             old_expected = int(m_hunk.group(2)) if m_hunk.group(2) is not None else 1
             new_expected = int(m_hunk.group(4)) if m_hunk.group(4) is not None else 1
+            hunk_ctx = m_hunk.group(5)
             hunk_count += 1
             i += 1
             old_seen = 0
             new_seen = 0
+            hunk_lines = []
             while i < n and (old_seen < old_expected or new_seen < new_expected):
                 hline = lines[i]
-                if hline.startswith("+") and not hline.startswith("+++ "):
+                if hline.startswith("+"):
                     new_seen += 1
-                elif hline.startswith("-") and not hline.startswith("--- "):
+                    hunk_lines.append((i + 1, hline))
+                elif hline.startswith("-"):
                     old_seen += 1
+                    hunk_lines.append((i + 1, hline))
                 elif hline.startswith(" ") or hline == "":
                     old_seen += 1
                     new_seen += 1
+                    hunk_lines.append((i + 1, hline))
                 elif hline.startswith("\\ No newline"):
-                    pass
+                    hunk_lines.append((i + 1, hline))
                 else:
                     errors.append(
                         f"{path}:{i + 1}: unexpected line inside hunk from line {hunk_start}: {hline!r}"
@@ -141,6 +285,8 @@ def validate_patch_file(path):
                 errors.append(
                     f"{path}:{hunk_start}: hunk count mismatch (expected -{old_expected} +{new_expected}, got -{old_seen} +{new_seen})"
                 )
+            elif current_rel_file.startswith("include/") and current_rel_file.endswith(".h"):
+                errors.extend(check_kmi_header_hunk(path, current_rel_file, hunk_ctx, hunk_lines))
             continue
         i += 1
 
@@ -202,6 +348,10 @@ def check_c_source(path, required_includes=(), guard=None):
     if not raw.strip():
         return [f"{path}: empty source file"]
 
+    no_comments, lex_err = strip_c_comments(raw, strip_literals=False)
+    if lex_err is not None:
+        return [f"{path}: {lex_err}"]
+
     cleaned, lex_err = strip_c_comments_and_literals(raw)
     if lex_err is not None:
         return [f"{path}: {lex_err}"]
@@ -237,7 +387,7 @@ def check_c_source(path, required_includes=(), guard=None):
         errors.append(f"{path}: {pp_depth} unclosed #if/#ifdef/#ifndef directive(s)")
 
     includes = set()
-    for line in cleaned.splitlines():
+    for line in no_comments.splitlines():
         m = INCLUDE_RE.match(line)
         if m:
             includes.add(m.group(1))
@@ -246,9 +396,9 @@ def check_c_source(path, required_includes=(), guard=None):
             errors.append(f"{path}: missing required #include {inc}")
 
     if guard is not None:
-        if not re.search(rf"^\s*#\s*ifndef\s+{re.escape(guard)}\b", cleaned, re.MULTILINE):
+        if not re.search(rf"^\s*#\s*ifndef\s+{re.escape(guard)}\b", no_comments, re.MULTILINE):
             errors.append(f"{path}: missing header guard #ifndef {guard}")
-        if not re.search(rf"^\s*#\s*define\s+{re.escape(guard)}\b", cleaned, re.MULTILINE):
+        if not re.search(rf"^\s*#\s*define\s+{re.escape(guard)}\b", no_comments, re.MULTILINE):
             errors.append(f"{path}: missing header guard #define {guard}")
 
     return errors

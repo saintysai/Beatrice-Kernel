@@ -27,6 +27,7 @@ class TestCheckDefconfig(unittest.TestCase):
         symbols, errors = check_defconfig.validate_defconfig(
             REPO_DIR / "config" / "beatrice_defconfig",
             anykernel_path=REPO_DIR / "anykernel.sh",
+            readme_path=REPO_DIR / "README.md",
         )
         self.assertEqual(errors, [])
         self.assertGreater(len(symbols), 5000)
@@ -71,7 +72,7 @@ class TestCheckDefconfig(unittest.TestCase):
 
     def test_missing_required_and_forbidden_enabled_detected(self):
         base = (REPO_DIR / "config" / "beatrice_defconfig").read_text(encoding="utf-8")
-        mutated = base.replace("CONFIG_HZ_500=y", "# CONFIG_HZ_500 is not set", 1)
+        mutated = base.replace("CONFIG_HZ_250=y", "# CONFIG_HZ_250 is not set", 1)
         mutated = mutated.replace(
             "# CONFIG_PID_IN_CONTEXTIDR is not set",
             "CONFIG_PID_IN_CONTEXTIDR=y",
@@ -81,26 +82,67 @@ class TestCheckDefconfig(unittest.TestCase):
             cfg = Path(tmp) / "mutated_defconfig"
             cfg.write_text(mutated, encoding="utf-8")
             _, errors = check_defconfig.validate_defconfig(cfg)
-            self.assertTrue(any("expected CONFIG_HZ_500=y" in e for e in errors))
+            self.assertTrue(any("expected CONFIG_HZ_250=y" in e for e in errors))
             self.assertTrue(any("CONFIG_PID_IN_CONTEXTIDR must be unset" in e for e in errors))
             self.assertTrue(any("choice group HZ" in e for e in errors))
 
-    def test_anykernel_version_mismatch_detected(self):
+    def test_kmi_abi_invariants_enforced(self):
+        base = (REPO_DIR / "config" / "beatrice_defconfig").read_text(encoding="utf-8")
+        mutated = base.replace(
+            "# CONFIG_MODULE_SIG_PROTECT is not set",
+            "CONFIG_MODULE_SIG_PROTECT=y",
+            1,
+        )
+        mutated = mutated.replace(
+            "# CONFIG_NO_HZ_FULL is not set",
+            "CONFIG_NO_HZ_FULL=y",
+            1,
+        )
+        mutated = mutated.replace(
+            "# CONFIG_BLK_WBT is not set",
+            "CONFIG_BLK_WBT=y",
+            1,
+        )
+        mutated = mutated.replace(
+            "CONFIG_KASAN_HW_TAGS=y",
+            "# CONFIG_KASAN_HW_TAGS is not set",
+            1,
+        )
+        mutated = mutated.replace(
+            'CONFIG_LOCALVERSION="-Beatrice-Kernel-20261205"',
+            'CONFIG_LOCALVERSION="-Beatrice Kernel-20261205"',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "kmi_broken_defconfig"
+            cfg.write_text(mutated, encoding="utf-8")
+            _, errors = check_defconfig.validate_defconfig(cfg)
+            self.assertTrue(any("CONFIG_MODULE_SIG_PROTECT must be unset" in e for e in errors))
+            self.assertTrue(any("CONFIG_NO_HZ_FULL must be unset" in e for e in errors))
+            self.assertTrue(any("CONFIG_BLK_WBT must be unset" in e for e in errors))
+            self.assertTrue(any("expected CONFIG_KASAN_HW_TAGS=y" in e for e in errors))
+            self.assertTrue(any("must not contain whitespace" in e for e in errors))
+
+    def test_anykernel_and_readme_version_mismatch_detected(self):
         with tempfile.TemporaryDirectory() as tmp:
             ak = Path(tmp) / "anykernel.sh"
             ak.write_text("kernel.string=Beatrice-Kernel v20990101\n", encoding="utf-8")
+            rd = Path(tmp) / "README.md"
+            rd.write_text("- Latest: `v20990101`\n", encoding="utf-8")
             _, errors = check_defconfig.validate_defconfig(
                 REPO_DIR / "config" / "beatrice_defconfig",
                 anykernel_path=ak,
+                readme_path=rd,
             )
-            self.assertTrue(any("version mismatch" in e for e in errors))
+            self.assertTrue(any("anykernel.sh" in e and "version mismatch" in e for e in errors))
+            self.assertTrue(any("README.md" in e and "version mismatch" in e for e in errors))
 
 
 class TestCheckPatches(unittest.TestCase):
     def test_repo_patches_and_overlays_valid(self):
         errors, patch_count, overlay_count = check_patches.validate_repo(REPO_DIR)
         self.assertEqual(errors, [])
-        self.assertEqual(patch_count, 17)
+        self.assertEqual(patch_count, 15)
         self.assertEqual(overlay_count, 5)
 
     def test_valid_patch_passes(self):
@@ -120,6 +162,132 @@ class TestCheckPatches(unittest.TestCase):
             pf = Path(tmp) / "0001-sample.patch"
             pf.write_text(content, encoding="utf-8")
             self.assertEqual(check_patches.validate_patch_file(pf), [])
+
+    def test_literal_plus_minus_header_lines_inside_hunk(self):
+        content = "\n".join(
+            [
+                "diff --git a/foo.c b/foo.c",
+                "--- a/foo.c",
+                "+++ b/foo.c",
+                "@@ -1,3 +1,3 @@",
+                " int a = 1;",
+                "--- x;",
+                "+++ x;",
+                " int c = 4;",
+            ]
+        ) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            pf = Path(tmp) / "0001-literal-hunk.patch"
+            pf.write_text(content, encoding="utf-8")
+            self.assertEqual(check_patches.validate_patch_file(pf), [])
+
+    def test_kmi_header_struct_guard_enforced(self):
+        unguarded = "\n".join(
+            [
+                "diff --git a/include/linux/sample.h b/include/linux/sample.h",
+                "--- a/include/linux/sample.h",
+                "+++ b/include/linux/sample.h",
+                "@@ -10,3 +10,4 @@ struct sample_state {",
+                " \tint a;",
+                "+\tint extra_field;",
+                " \tint b;",
+                " };",
+            ]
+        ) + "\n"
+        unguarded_ctx = "\n".join(
+            [
+                "diff --git a/include/linux/sample.h b/include/linux/sample.h",
+                "--- a/include/linux/sample.h",
+                "+++ b/include/linux/sample.h",
+                "@@ -9,4 +9,5 @@",
+                " struct sample_state {",
+                " \tint a;",
+                "+\tint extra_field;",
+                " \tint b;",
+                " };",
+            ]
+        ) + "\n"
+        guarded_genksyms = "\n".join(
+            [
+                "diff --git a/include/linux/sample.h b/include/linux/sample.h",
+                "--- a/include/linux/sample.h",
+                "+++ b/include/linux/sample.h",
+                "@@ -10,3 +10,6 @@ struct sample_state {",
+                " \tint a;",
+                "+#ifndef __GENKSYMS__",
+                "+\tint extra_field;",
+                "+#endif",
+                " \tint b;",
+                " };",
+            ]
+        ) + "\n"
+        guarded_union = "\n".join(
+            [
+                "diff --git a/include/linux/sample.h b/include/linux/sample.h",
+                "--- a/include/linux/sample.h",
+                "+++ b/include/linux/sample.h",
+                "@@ -10,3 +10,13 @@ struct sample_state {",
+                " \tint a;",
+                "+#ifdef __GENKSYMS__",
+                " \tu64 stamp;",
+                "+#else",
+                "+\tunion {",
+                "+\t\tu64 __kabi_placeholder;",
+                "+\t\tstruct {",
+                "+\t\t\tu32 lo;",
+                "+\t\t\tu32 hi;",
+                "+\t\t};",
+                "+\t};",
+                "+#endif",
+                " };",
+            ]
+        ) + "\n"
+        guarded_kabi = "\n".join(
+            [
+                "diff --git a/include/linux/sample.h b/include/linux/sample.h",
+                "--- a/include/linux/sample.h",
+                "+++ b/include/linux/sample.h",
+                "@@ -10,4 +10,4 @@ struct sample_state {",
+                " \tint a;",
+                "-\tANDROID_KABI_RESERVE(1);",
+                "+\tANDROID_KABI_USE(1, int extra_field);",
+                " \tint b;",
+                " };",
+            ]
+        ) + "\n"
+        new_struct = "\n".join(
+            [
+                "diff --git a/include/linux/sample.h b/include/linux/sample.h",
+                "--- a/include/linux/sample.h",
+                "+++ b/include/linux/sample.h",
+                "@@ -20,3 +20,6 @@ void sample_fn(void);",
+                " void sample_fn(void);",
+                "+struct sample_private {",
+                "+\tint x;",
+                "+};",
+                " ",
+                " void sample_other(void);",
+            ]
+        ) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, body in (
+                ("0001-bad-kmi.patch", unguarded),
+                ("0002-bad-kmi-ctx.patch", unguarded_ctx),
+            ):
+                p_bad = Path(tmp) / name
+                p_bad.write_text(body, encoding="utf-8")
+                errs = check_patches.validate_patch_file(p_bad)
+                self.assertTrue(any("unguarded struct modification" in e for e in errs))
+
+            for name, body in (
+                ("0003-genksyms.patch", guarded_genksyms),
+                ("0004-union.patch", guarded_union),
+                ("0005-kabi.patch", guarded_kabi),
+                ("0006-new-struct.patch", new_struct),
+            ):
+                pf = Path(tmp) / name
+                pf.write_text(body, encoding="utf-8")
+                self.assertEqual(check_patches.validate_patch_file(pf), [])
 
     def test_hunk_count_mismatch_detected(self):
         content = "\n".join(
@@ -178,6 +346,7 @@ class TestCheckPatches(unittest.TestCase):
                 "#ifndef TEST_GUARD_H",
                 "#define TEST_GUARD_H",
                 "#include <net/tcp.h>",
+                '#include "local_header.h"',
                 f"{blk_open} unmatched brace {{ inside comment {blk_close}",
                 f"{line_cmt} unmatched paren ) inside line comment",
                 'static const char *s = "unmatched [ and }";',
@@ -207,7 +376,7 @@ class TestCheckPatches(unittest.TestCase):
             self.assertEqual(
                 check_patches.check_c_source(
                     ok_path,
-                    required_includes=("<net/tcp.h>",),
+                    required_includes=("<net/tcp.h>", '"local_header.h"'),
                     guard="TEST_GUARD_H",
                 ),
                 [],
@@ -260,11 +429,22 @@ class TestDiffDefconfig(unittest.TestCase):
         self.assertEqual(filtered["removed"], {})
         self.assertEqual(filtered["changed"], {"CONFIG_B": (None, "y")})
 
-    def test_cli_json_and_exit_code(self):
+        shared = diff_defconfig.diff_configs(base, target, only_shared=True)
+        self.assertEqual(shared["added"], {})
+        self.assertEqual(shared["removed"], {})
+        self.assertEqual(
+            shared["changed"],
+            {
+                "CONFIG_B": (None, "y"),
+                "CONFIG_C": ('"old"', '"new"'),
+            },
+        )
+
+    def test_cli_json_exit_code_and_only_shared(self):
         with tempfile.TemporaryDirectory() as tmp:
             p1 = Path(tmp) / "a.config"
             p2 = Path(tmp) / "b.config"
-            p1.write_text("CONFIG_FOO=y\n# CONFIG_BAR is not set\n", encoding="utf-8")
+            p1.write_text("CONFIG_FOO=y\n# CONFIG_BAR is not set\nCONFIG_BASE_ONLY=y\n", encoding="utf-8")
             p2.write_text("CONFIG_FOO=y\nCONFIG_BAR=y\nCONFIG_BAZ=m\n", encoding="utf-8")
 
             buf = io.StringIO()
@@ -273,7 +453,19 @@ class TestDiffDefconfig(unittest.TestCase):
             self.assertEqual(rc, 1)
             data = json.loads(buf.getvalue())
             self.assertEqual(data["added"], {"CONFIG_BAZ": "m"})
+            self.assertEqual(data["removed"], {"CONFIG_BASE_ONLY": "y"})
             self.assertEqual(data["changed"], {"CONFIG_BAR": {"base": "n", "target": "y"}})
+
+            buf_shared = io.StringIO()
+            with contextlib.redirect_stdout(buf_shared):
+                rc_shared = diff_defconfig.main(
+                    ["--base", str(p1), str(p2), "--only-shared", "--json", "--exit-code"]
+                )
+            self.assertEqual(rc_shared, 1)
+            shared_data = json.loads(buf_shared.getvalue())
+            self.assertEqual(shared_data["added"], {})
+            self.assertEqual(shared_data["removed"], {})
+            self.assertEqual(shared_data["changed"], {"CONFIG_BAR": {"base": "n", "target": "y"}})
 
             buf_same = io.StringIO()
             with contextlib.redirect_stdout(buf_same):

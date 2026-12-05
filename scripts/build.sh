@@ -10,6 +10,7 @@ Usage: $(basename "$0") --kernel-dir <path> [options]
 
 Options:
   --kernel-dir DIR     Android GKI 6.1 kernel source directory (or \$KERNEL_DIR)
+  --ksu-dir DIR        Optional KernelSU source directory for KSU patches
   --clang-dir DIR      AOSP Clang toolchain root containing bin/clang
   --defconfig FILE     Defconfig path (default: config/beatrice_defconfig)
   --out DIR            Kernel build output directory (default: <kernel-dir>/out)
@@ -48,11 +49,16 @@ configure_ksu_variant() {
 	local variant="$3"
 	local cfg_tool="${kernel_dir}/scripts/config"
 	local dot_config="${out_dir}/.config"
+	local sym
 	if [[ ! -x "$cfg_tool" ]]; then
 		echo "error: missing kernel config helper: ${cfg_tool}" >&2
 		return 1
 	fi
 	if [[ "$variant" == "none" ]]; then
+		while IFS= read -r sym; do
+			[[ -n "$sym" ]] || continue
+			"$cfg_tool" --file "$dot_config" --disable "$sym"
+		done < <(sed -n 's/^\(CONFIG_KSU[A-Za-z0-9_]*\)=.*/\1/p' "$dot_config" | sort -u)
 		"$cfg_tool" --file "$dot_config" \
 			--disable CONFIG_KSU \
 			--disable CONFIG_KSU_SUSFS \
@@ -84,6 +90,10 @@ package_anykernel() {
 	cp -a "${ak3_dir}/." "${stage_dir}/"
 	rm -rf "${stage_dir}/.git" "${stage_dir}/.github" "${stage_dir}/README.md"
 	install -m 0755 "${REPO_DIR}/anykernel.sh" "${stage_dir}/anykernel.sh"
+	sed -i -E "s/v[0-9]{8}/v${version}/g" "${stage_dir}/anykernel.sh"
+	if [[ "$variant" == "none" ]]; then
+		sed -i -E 's/[[:space:]]*\|[[:space:]]*SuSFS[^")]*//g' "${stage_dir}/anykernel.sh"
+	fi
 	install -m 0644 "$image_path" "${stage_dir}/Image"
 
 	zip_name="Beatrice-Kernel-v${version}-${variant}.zip"
@@ -98,6 +108,7 @@ package_anykernel() {
 
 main() {
 	local kernel_dir="${KERNEL_DIR:-}"
+	local ksu_dir="${KSU_DIR:-}"
 	local clang_dir="${CLANG_DIR:-}"
 	local defconfig="${REPO_DIR}/config/beatrice_defconfig"
 	local out_dir=""
@@ -112,6 +123,11 @@ main() {
 			--kernel-dir)
 				[[ $# -ge 2 ]] || { echo "error: --kernel-dir requires an argument" >&2; exit 2; }
 				kernel_dir="$2"
+				shift 2
+				;;
+			--ksu-dir)
+				[[ $# -ge 2 ]] || { echo "error: --ksu-dir requires an argument" >&2; exit 2; }
+				ksu_dir="$2"
 				shift 2
 				;;
 			--clang-dir)
@@ -166,11 +182,27 @@ main() {
 
 	validate_ksu_variant "$ksu_variant"
 
-	if [[ -z "$kernel_dir" || ! -d "$kernel_dir" ]]; then
+	if [[ -z "$kernel_dir" ]]; then
+		if [[ "$dry_run" -eq 1 ]]; then
+			kernel_dir="${REPO_DIR}"
+		else
+			echo "error: valid --kernel-dir is required" >&2
+			exit 2
+		fi
+	elif [[ ! -d "$kernel_dir" ]]; then
 		echo "error: valid --kernel-dir is required" >&2
 		exit 2
+	else
+		kernel_dir="$(cd "$kernel_dir" && pwd)"
 	fi
-	kernel_dir="$(cd "$kernel_dir" && pwd)"
+
+	if [[ -n "$ksu_dir" ]]; then
+		if [[ ! -d "$ksu_dir" ]]; then
+			echo "error: --ksu-dir does not exist: ${ksu_dir}" >&2
+			exit 2
+		fi
+		ksu_dir="$(cd "$ksu_dir" && pwd)"
+	fi
 
 	if [[ ! -f "$defconfig" ]]; then
 		echo "error: defconfig not found: ${defconfig}" >&2
@@ -181,6 +213,17 @@ main() {
 	if [[ -z "$out_dir" ]]; then
 		out_dir="${kernel_dir}/out"
 	fi
+	if [[ "$dry_run" -eq 1 ]]; then
+		if [[ -d "$out_dir" ]]; then
+			out_dir="$(cd "$out_dir" && pwd)"
+		elif [[ "$out_dir" != /* ]]; then
+			out_dir="${PWD}/${out_dir#./}"
+		fi
+	else
+		mkdir -p "$out_dir"
+		out_dir="$(cd "$out_dir" && pwd)"
+	fi
+
 	if [[ -z "$jobs" ]]; then
 		jobs="$(nproc)"
 	fi
@@ -194,12 +237,16 @@ main() {
 			echo "error: --clang-dir missing bin/: ${clang_dir}" >&2
 			exit 2
 		fi
+		clang_dir="$(cd "$clang_dir" && pwd)"
 		export PATH="${clang_dir}/bin:${PATH}"
 	fi
 
-	if [[ -n "$ak3_dir" && ! -d "$ak3_dir" ]]; then
-		echo "error: --ak3-dir does not exist: ${ak3_dir}" >&2
-		exit 2
+	if [[ -n "$ak3_dir" ]]; then
+		if [[ ! -d "$ak3_dir" ]]; then
+			echo "error: --ak3-dir does not exist: ${ak3_dir}" >&2
+			exit 2
+		fi
+		ak3_dir="$(cd "$ak3_dir" && pwd)"
 	fi
 
 	local version
@@ -225,6 +272,9 @@ main() {
 
 	if [[ "$dry_run" -eq 1 ]]; then
 		printf 'kernel_dir=%s\n' "$kernel_dir"
+		if [[ -n "$ksu_dir" ]]; then
+			printf 'ksu_dir=%s\n' "$ksu_dir"
+		fi
 		printf 'defconfig=%s\n' "$defconfig"
 		printf 'out_dir=%s\n' "$out_dir"
 		printf 'jobs=%s\n' "$jobs"
@@ -245,10 +295,15 @@ main() {
 	fi
 
 	if [[ "$apply_patches" -eq 1 ]]; then
-		"${SCRIPT_DIR}/apply-patches.sh" --apply --kernel-dir "$kernel_dir"
+		local patch_args=(--apply --kernel-dir "$kernel_dir")
+		if [[ "$ksu_variant" == "none" ]]; then
+			patch_args+=(--no-ksu)
+		elif [[ -n "$ksu_dir" ]]; then
+			patch_args+=(--ksu-dir "$ksu_dir")
+		fi
+		"${SCRIPT_DIR}/apply-patches.sh" "${patch_args[@]}"
 	fi
 
-	mkdir -p "$out_dir"
 	cp "$defconfig" "${out_dir}/.config"
 	configure_ksu_variant "$kernel_dir" "$out_dir" "$ksu_variant"
 
