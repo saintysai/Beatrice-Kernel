@@ -28,4 +28,8 @@ jobs:
       - name: Compile Python scripts
         run: python3 -m py_compile scripts/*.py scripts/tests/*.py
       - name: Check shell script syntax
-        run: bash -n anykernel.sh scripts/apply-patches.sh scripts/build.sh
+        run: |
+          bash -n scripts/*.sh
+          sh -n anykernel.sh
+      - name: Dry-run build script
+        run: bash scripts/build.sh --dry-run
